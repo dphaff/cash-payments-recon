@@ -1,363 +1,211 @@
 # Cash / Payments Reconciliation and Exceptions System
 
-## Project Summary
+> **Synthetic educational simulation — not production software.**
+>
+> This project is an AI-assisted development exercise using invented merchant, PSP and bank data. It does not process real financial records and makes no production-readiness claim.
 
-This project simulates a daily cash and payments reconciliation process for a UK merchant receiving GBP card payments through one payment service provider (PSP).
+## What problem does it demonstrate?
 
-The system validates input files, reconciles internal merchant events to PSP settlement detail, derives expected PSP settlement batch totals, reconciles expected payouts to bank receipts, classifies exceptions, persists open breaks in SQLite, and exports analyst-friendly CSV and Excel reports.
+A payments operations team must establish that money recorded by the merchant appears in the payment service provider (PSP) settlement file and is then received in the bank account. This repository models that daily control for:
 
-The project is designed as a portfolio piece for operations, reconciliations, payments operations, fintech operations, middle office, MI/reporting, and operational controls roles.
+- one merchant;
+- one PSP;
+- one GBP bank account; and
+- synthetic CSV extracts.
 
----
-
-## Business Scenario
-
-A UK merchant receives GBP card payments via one PSP.
-
-The PSP settles net funds daily into one GBP bank account.
-
-Operations performs daily reconciliation across:
-
-1. **Internal event ledger**
-   - merchant-side payments and refunds
-
-2. **PSP settlement detail**
-   - transaction-level PSP settlement records
-   - gross amounts
-   - PSP fees
-   - net settlement amounts
-   - settlement batch IDs
-
-3. **Bank receipt extract**
-   - bank-side evidence of PSP payout receipt
-
-The operational goal is to confirm:
+The control chain is:
 
 ```text
-internal merchant events
-        ↓
+internal payment/refund events
+        ↓ match by merchant reference, event type and gross amount
 PSP settlement detail
-        ↓
+        ↓ sum net amounts by settlement batch
 expected PSP payout
-        ↓
+        ↓ match batch reference, amount and currency
 bank receipt
 ```
 
----
+The application validates the three inputs, performs both reconciliation stages, classifies breaks, persists open exceptions in SQLite, calculates ageing, and exports CSV, management information (MI) and Excel outputs.
 
-## Scope
+## Scope and limitations
 
-### In Scope for v1
+Included: payments, refunds, PSP fees, daily processing, deterministic matching, amount tolerance handling already implemented by the project, duplicate-quality checks, exception classification, SQLite run history and exception queue, ageing, CSV reports, MI summary and an Excel workbook.
 
-- One merchant
-- One PSP
-- One GBP bank account
-- One currency: GBP
-- Daily batch process
-- Internal event ledger
-- PSP transaction-level settlement detail
-- Bank receipt extract
-- Payments, refunds, and PSP fees
-- Two-stage reconciliation
-- Exception classification
-- SQLite run history
-- SQLite exception queue
-- Open exception ageing
-- CSV outputs
-- Daily MI summary
-- Excel workbook export
+Not included: multiple PSPs, multiple currencies, FX, chargebacks, partial captures, reserves, rolling holds, real-time processing, manual adjustments, case closure workflow, a user interface, a web service, cloud infrastructure or production integrations.
 
-### Out of Scope for v1
+The examples are intentionally small. They demonstrate control mechanics, not the operational complexity, security, resilience, data governance or reconciliation policy required for a live financial system.
 
-- Multi-currency
-- Multiple PSPs
-- Chargebacks
-- Manual adjustments
-- Partial captures
-- Reserve movements
-- Rolling holds
-- FX
-- Real-time processing
-- UI / web app
-- Manual case editing workflow
+## Reconciliation logic
 
----
+### Stage 1: internal events to PSP settlement detail
 
-## Reconciliation Design
-
-### Stage 1 — Internal Events to PSP Settlement Detail
-
-The first control checks whether merchant-side events appear correctly in the PSP settlement file.
-
-Match key:
+The matching key is:
 
 ```text
 merchant_reference + event_type + gross_amount
 ```
 
-PSP fee rows are ignored in this stage because fees do not originate from the internal merchant event ledger.
+PSP fee rows are not expected to exist in the internal event ledger, so they are ignored for this stage. Possible results are:
 
-Possible outcomes:
-
-| Status | Meaning |
+| Result | Meaning |
 |---|---|
-| `MATCHED` | Internal event has matching PSP row |
-| `INTERNAL_MISSING_IN_PSP` | Internal event not found in PSP detail |
-| `PSP_MISSING_IN_INTERNAL` | PSP row not found in internal ledger |
+| `MATCHED` | An internal event has a corresponding PSP row. |
+| `INTERNAL_MISSING_IN_PSP` | An internal event is absent from PSP detail. |
+| `PSP_MISSING_IN_INTERNAL` | A non-fee PSP row has no corresponding internal event. |
 
-### Stage 2 — PSP Expected Payout to Bank Receipt
+### Stage 2: PSP expected payout to bank receipt
 
-The second control checks whether the expected PSP batch payout arrived in the bank account.
+The expected payout is the sum of `net_amount` by `settlement_batch_id`, including PSP fee rows. A bank receipt is matched using the settlement batch identifier in the bank reference, amount and currency. Possible results are:
 
-The system derives expected payout totals from PSP transaction-level detail:
-
-```text
-expected payout = sum(net_amount) by settlement_batch_id
-```
-
-It then matches each derived PSP batch total to a bank receipt using:
-
-```text
-settlement_batch_id contained in bank_reference
-+
-amount match
-+
-currency match
-```
-
-Possible outcomes:
-
-| Status | Meaning |
+| Result | Meaning |
 |---|---|
-| `MATCHED` | Expected PSP payout matched to bank receipt |
-| `EXPECTED_PAYOUT_MISSING_IN_BANK` | PSP expected payout not found in bank |
-| `BANK_RECEIPT_MISSING_EXPECTED_PAYOUT` | Bank receipt not explained by PSP expected payout |
+| `MATCHED` | The expected payout agrees to a bank receipt. |
+| `EXPECTED_PAYOUT_MISSING_IN_BANK` | A PSP payout is not evidenced by a bank receipt. |
+| `BANK_RECEIPT_MISSING_EXPECTED_PAYOUT` | A bank receipt is not explained by a PSP expected payout. |
 
----
+### Exception classification and ageing
 
-## Exception Classification
+Raw breaks become analyst-facing exception types:
 
-Raw reconciliation breaks are converted into analyst-friendly exception categories.
-
-| Raw status | Exception type |
+| Raw result | Exception type |
 |---|---|
 | `INTERNAL_MISSING_IN_PSP` | `MISSING_PSP_TRANSACTION` |
 | `PSP_MISSING_IN_INTERNAL` | `UNEXPECTED_PSP_TRANSACTION` |
 | `EXPECTED_PAYOUT_MISSING_IN_BANK` | `MISSING_BANK_RECEIPT` |
 | `BANK_RECEIPT_MISSING_EXPECTED_PAYOUT` | `UNEXPECTED_BANK_RECEIPT` |
 
-Open exceptions can be listed with ageing buckets:
+Open exceptions are stored in the SQLite `exception_queue` with run ID, source stage, severity, amount, description and creation timestamp. The CLI reports age in these buckets: `0-1 days`, `2-3 days`, `4-7 days` and `8+ days`.
 
-```text
-0-1 days
-2-3 days
-4-7 days
-8+ days
-```
+## Control matrix
 
----
-
-## Tech Stack
-
-- Python
-- SQLite
-- SQL
-- CSV input/output
-- Excel workbook export
-- pytest
-- openpyxl
-
----
-
-## Project Structure
-
-```text
-cash-payments-recon/
-├── examples/
-│   ├── internal_events_valid.csv
-│   ├── internal_events_invalid.csv
-│   ├── psp_settlement_valid.csv
-│   ├── psp_settlement_invalid.csv
-│   ├── bank_receipts_valid.csv
-│   ├── bank_receipts_invalid.csv
-│   └── bank_receipts_mismatch.csv
-├── src/
-│   └── cash_recon/
-│       ├── cli.py
-│       ├── db.py
-│       ├── exceptions.py
-│       ├── excel.py
-│       ├── mi.py
-│       ├── outputs.py
-│       ├── io/
-│       │   ├── internal_events.py
-│       │   ├── psp_settlement.py
-│       │   └── bank_receipts.py
-│       └── recon/
-│           ├── internal_psp.py
-│           ├── psp_batches.py
-│           └── psp_bank.py
-├── tests/
-├── pyproject.toml
-├── README.md
-└── .gitignore
-```
-
----
+| Source | Grain | Matching key / control | Exception classes | Output |
+|---|---|---|---|---|
+| Internal event CSV | One merchant payment or refund event | Merchant reference + event type + gross amount | Missing or unexpected PSP transaction | Internal-to-PSP CSV and workbook sheet |
+| PSP settlement CSV | One PSP settlement row | Batch aggregation of net amounts; fee rows retained for payout calculation | Input validation, duplicate-quality checks, missing/unexpected internal event | PSP-to-bank CSV and workbook sheet |
+| Bank receipt CSV | One bank receipt | Batch reference + amount + currency | Missing or unexpected bank receipt | PSP-to-bank CSV and workbook sheet |
+| Reconciliation run | One execution | Run ID and deterministic source results | Classified exceptions and severity | SQLite history, exception queue, MI CSV and workbook |
 
 ## Installation
 
-Create and activate a virtual environment:
+### POSIX shell (Linux, macOS or Git Bash)
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
+python -m pip install -e ".[dev]"
 ```
 
-Install the project in editable mode with development dependencies:
+### Native Windows Command Prompt
+
+```bat
+py -3 -m venv .venv
+.venv\Scripts\activate.bat
+python -m pip install -e ".[dev]"
+```
+
+The package requires Python 3.11 or later. The installed console command is `cash-recon`.
+
+## Tests
+
+Run the complete suite from the project root after activating the environment:
 
 ```bash
-pip install -e ".[dev]"
+python -m pytest -q
 ```
 
----
+The current readiness verification observed **48 passed**. The number may change as tests evolve; the command above is the authoritative check.
 
-## Run Tests
+## Concise end-to-end demonstration
+
+The repository's `examples/` files are invented data. The following uses one disposable output directory and one disposable SQLite database. Run the successful case first, then the mismatch case.
+
+### POSIX shell
 
 ```bash
-pytest
-```
+rm -rf demo-out demo-data
+mkdir -p demo-out demo-data
 
-Expected result:
-
-```text
-34 passed
-```
-
-The exact number may change as more tests are added.
-
----
-
-## CLI Commands
-
-### Show Version
-
-```bash
-cash-recon --version
-```
-
-### Validate Internal Events
-
-```bash
-cash-recon validate-internal --internal examples/internal_events_valid.csv
-```
-
-### Validate PSP Settlement Detail
-
-```bash
-cash-recon validate-psp --psp examples/psp_settlement_valid.csv
-```
-
-### Validate Bank Receipts
-
-```bash
-cash-recon validate-bank --bank examples/bank_receipts_valid.csv
-```
-
-### Reconcile Internal Events to PSP
-
-```bash
-cash-recon reconcile-internal-psp \
-  --internal examples/internal_events_valid.csv \
-  --psp examples/psp_settlement_valid.csv
-```
-
-### Derive PSP Batch Totals
-
-```bash
-cash-recon derive-psp-batches --psp examples/psp_settlement_valid.csv
-```
-
-### Reconcile PSP Expected Payout to Bank
-
-```bash
-cash-recon reconcile-psp-bank \
-  --psp examples/psp_settlement_valid.csv \
-  --bank examples/bank_receipts_valid.csv
-```
-
-### Classify Exceptions
-
-```bash
-cash-recon classify-exceptions \
-  --internal examples/internal_events_valid.csv \
-  --psp examples/psp_settlement_valid.csv \
-  --bank examples/bank_receipts_mismatch.csv
-```
-
-### Initialise SQLite Database
-
-```bash
-cash-recon init-db --db data/recon.sqlite3
-```
-
-### Persist Exceptions
-
-```bash
-cash-recon persist-exceptions \
-  --db data/recon.sqlite3 \
-  --run-id RUN-001 \
-  --internal examples/internal_events_valid.csv \
-  --psp examples/psp_settlement_valid.csv \
-  --bank examples/bank_receipts_mismatch.csv
-```
-
-### List Open Exceptions with Ageing
-
-```bash
-cash-recon list-open-exceptions --db data/recon.sqlite3
-```
-
-### Export Detailed CSV Reports
-
-```bash
 cash-recon export-reports \
-  --run-id RUN-002 \
+  --run-id DEMO-VALID \
   --internal examples/internal_events_valid.csv \
   --psp examples/psp_settlement_valid.csv \
-  --bank examples/bank_receipts_mismatch.csv \
-  --outdir out
-```
-
-### Export Daily MI Summary CSV
-
-```bash
+  --bank examples/bank_receipts_valid.csv \
+  --outdir demo-out
 cash-recon export-mi-summary \
-  --run-id RUN-003 \
+  --run-id DEMO-VALID \
   --internal examples/internal_events_valid.csv \
   --psp examples/psp_settlement_valid.csv \
-  --bank examples/bank_receipts_mismatch.csv \
-  --outdir out
-```
-
-### Export Excel Workbook
-
-```bash
+  --bank examples/bank_receipts_valid.csv \
+  --outdir demo-out
 cash-recon export-excel \
-  --run-id RUN-004 \
+  --run-id DEMO-VALID \
+  --internal examples/internal_events_valid.csv \
+  --psp examples/psp_settlement_valid.csv \
+  --bank examples/bank_receipts_valid.csv \
+  --outdir demo-out
+
+cash-recon export-reports \
+  --run-id DEMO-MISMATCH \
   --internal examples/internal_events_valid.csv \
   --psp examples/psp_settlement_valid.csv \
   --bank examples/bank_receipts_mismatch.csv \
-  --outdir out
+  --outdir demo-out
+cash-recon export-mi-summary \
+  --run-id DEMO-MISMATCH \
+  --internal examples/internal_events_valid.csv \
+  --psp examples/psp_settlement_valid.csv \
+  --bank examples/bank_receipts_mismatch.csv \
+  --outdir demo-out
+cash-recon export-excel \
+  --run-id DEMO-MISMATCH \
+  --internal examples/internal_events_valid.csv \
+  --psp examples/psp_settlement_valid.csv \
+  --bank examples/bank_receipts_mismatch.csv \
+  --outdir demo-out
+
+cash-recon persist-exceptions \
+  --db demo-data/recon.sqlite3 \
+  --run-id DEMO-MISMATCH \
+  --internal examples/internal_events_valid.csv \
+  --psp examples/psp_settlement_valid.csv \
+  --bank examples/bank_receipts_mismatch.csv
+cash-recon list-open-exceptions --db demo-data/recon.sqlite3
 ```
 
-This creates:
+### Native Windows Command Prompt
+
+After activating `.venv` with `.venv\Scripts\activate.bat`, use the same commands with Windows path separators. For example:
+
+```bat
+cash-recon export-excel --run-id DEMO-VALID --internal examples\internal_events_valid.csv --psp examples\psp_settlement_valid.csv --bank examples\bank_receipts_valid.csv --outdir demo-out
+cash-recon export-excel --run-id DEMO-MISMATCH --internal examples\internal_events_valid.csv --psp examples\psp_settlement_valid.csv --bank examples\bank_receipts_mismatch.csv --outdir demo-out
+```
+
+The other commands are identical apart from the path separators.
+
+### Expected demonstration result
+
+The valid run should show four matched internal events, one matched PSP payout and zero exceptions. The synthetic PSP rows independently sum to a net payout of **GBP 37.05**, and the valid bank receipt is **GBP 37.05**.
+
+The mismatch run should produce two identifiable exceptions:
+
+- `MISSING_BANK_RECEIPT` — high severity, expected payout GBP 37.05;
+- `UNEXPECTED_BANK_RECEIPT` — medium severity, bank receipt GBP 99.99.
+
+The mismatch MI summary should report two total exceptions, one high-severity exception and one medium-severity exception.
+
+Expected files for each run are:
 
 ```text
-out/RUN-004/reconciliation_report.xlsx
+demo-out/<run_id>/internal_psp_recon.csv
+demo-out/<run_id>/psp_bank_recon.csv
+demo-out/<run_id>/exceptions.csv
+demo-out/<run_id>/mi_summary.csv
+demo-out/<run_id>/reconciliation_report.xlsx
+demo-data/recon.sqlite3
 ```
 
-Workbook sheets:
+The workbook contains these sheets:
 
 ```text
 MI Summary
@@ -366,11 +214,11 @@ PSP to Bank
 Exceptions
 ```
 
----
+The SQLite command persists the mismatch exceptions and `list-open-exceptions` displays their status and current ageing bucket. Generated demo files are disposable and should not be committed.
 
-## Full Demo Flow
+## Other CLI controls
 
-Run these commands from the project root.
+Validate each source independently:
 
 ```bash
 cash-recon validate-internal --internal examples/internal_events_valid.csv
@@ -378,165 +226,51 @@ cash-recon validate-psp --psp examples/psp_settlement_valid.csv
 cash-recon validate-bank --bank examples/bank_receipts_valid.csv
 ```
 
-Run the two reconciliation stages:
+Run the two reconciliation stages without exporting:
 
 ```bash
-cash-recon reconcile-internal-psp \
-  --internal examples/internal_events_valid.csv \
-  --psp examples/psp_settlement_valid.csv
+cash-recon reconcile-internal-psp --internal examples/internal_events_valid.csv --psp examples/psp_settlement_valid.csv
+cash-recon derive-psp-batches --psp examples/psp_settlement_valid.csv
+cash-recon reconcile-psp-bank --psp examples/psp_settlement_valid.csv --bank examples/bank_receipts_valid.csv
 ```
+
+Initialise a database explicitly when required:
 
 ```bash
-cash-recon reconcile-psp-bank \
-  --psp examples/psp_settlement_valid.csv \
-  --bank examples/bank_receipts_valid.csv
+cash-recon init-db --db demo-data/recon.sqlite3
 ```
 
-Run a mismatch case that creates exceptions:
+## Candidate walkthrough
 
-```bash
-cash-recon classify-exceptions \
-  --internal examples/internal_events_valid.csv \
-  --psp examples/psp_settlement_valid.csv \
-  --bank examples/bank_receipts_mismatch.csv
-```
+A reviewer can follow the implementation in this order:
 
-Persist those exceptions:
+1. `src/cash_recon/io/` — source-specific CSV validation and loading.
+2. `src/cash_recon/recon/internal_psp.py` — event-to-PSP matching.
+3. `src/cash_recon/recon/psp_batches.py` — expected payout derivation.
+4. `src/cash_recon/recon/psp_bank.py` — payout-to-bank matching.
+5. `src/cash_recon/exceptions.py` — exception types, descriptions and severity.
+6. `src/cash_recon/db.py` — run history, exception queue and ageing queries.
+7. `src/cash_recon/mi.py`, `outputs.py` and `excel.py` — MI and analyst outputs.
+8. `src/cash_recon/cli.py` — reproducible command-line entry points.
+9. `tests/` — validation, matching, classification, persistence and read-back coverage.
 
-```bash
-cash-recon persist-exceptions \
-  --db data/recon.sqlite3 \
-  --run-id DEMO-RUN-001 \
-  --internal examples/internal_events_valid.csv \
-  --psp examples/psp_settlement_valid.csv \
-  --bank examples/bank_receipts_mismatch.csv
-```
-
-List open aged exceptions:
-
-```bash
-cash-recon list-open-exceptions --db data/recon.sqlite3
-```
-
-Export reports:
-
-```bash
-cash-recon export-reports \
-  --run-id DEMO-RUN-002 \
-  --internal examples/internal_events_valid.csv \
-  --psp examples/psp_settlement_valid.csv \
-  --bank examples/bank_receipts_mismatch.csv \
-  --outdir out
-```
-
-Export MI summary:
-
-```bash
-cash-recon export-mi-summary \
-  --run-id DEMO-RUN-003 \
-  --internal examples/internal_events_valid.csv \
-  --psp examples/psp_settlement_valid.csv \
-  --bank examples/bank_receipts_mismatch.csv \
-  --outdir out
-```
-
-Export Excel workbook:
-
-```bash
-cash-recon export-excel \
-  --run-id DEMO-RUN-004 \
-  --internal examples/internal_events_valid.csv \
-  --psp examples/psp_settlement_valid.csv \
-  --bank examples/bank_receipts_mismatch.csv \
-  --outdir out
-```
-
----
-
-## Example Output Files
-
-CSV reports:
+## Project structure
 
 ```text
-out/<run_id>/internal_psp_recon.csv
-out/<run_id>/psp_bank_recon.csv
-out/<run_id>/exceptions.csv
-out/<run_id>/mi_summary.csv
+examples/                 Synthetic source files and mismatch cases
+src/cash_recon/            Application code
+  io/                      Input validation and loading
+  recon/                   Reconciliation stages
+  db.py                    SQLite persistence and ageing
+tests/                     Automated tests and output read-back checks
+pyproject.toml             Package, CLI and test configuration
+IMPLEMENTATION_REPORT.md   Readiness validation record
 ```
 
-Excel workbook:
+## AI-assisted development disclosure
 
-```text
-out/<run_id>/reconciliation_report.xlsx
-```
+This repository was developed with AI assistance and reviewed through automated tests and explicit output read-back. The implementation remains a deliberately bounded educational simulation using synthetic data; AI assistance is not evidence that the design is suitable for production use.
 
-Local SQLite database:
+## Licence
 
-```text
-data/recon.sqlite3
-```
-
-Generated files in `out/` and `data/` are ignored by Git.
-
----
-
-## What This Project Demonstrates
-
-This project demonstrates:
-
-- payment reconciliation workflow understanding
-- cash settlement control design
-- internal ledger to external provider reconciliation
-- PSP net settlement derivation
-- bank receipt matching
-- exception classification
-- persisted exception queue design
-- ageing logic for unresolved breaks
-- run history and auditability
-- analyst-friendly CSV reporting
-- Excel workbook output
-- Python CLI development
-- SQLite persistence
-- pytest test coverage
-
----
-
-## Portfolio Positioning
-
-This project is intended to demonstrate the ability to bridge operations and data.
-
-It is relevant to roles such as:
-
-- Operations Analyst
-- Reconciliations Analyst
-- Payments Operations Analyst
-- Investment Operations Analyst
-- Middle Office Analyst
-- Trade Support Analyst
-- Operations Data Analyst
-- MI / Reporting Analyst
-- Process and Controls Analyst
-
-The core value shown is:
-
-```text
-I can understand an operational finance process, define control points, implement deterministic reconciliation logic, classify exceptions, persist unresolved breaks, and produce outputs usable by analysts and managers.
-```
-
----
-
-## Possible Future Enhancements
-
-Possible v2 improvements:
-
-- second demo dataset with multiple settlement batches
-- Power BI dashboard layer
-- configurable PSP mapping rules
-- exception closure workflow
-- duplicate detection
-- tolerance-based matching
-- multi-currency handling
-- chargeback handling
-- manual adjustment support
-- richer SQL MI views
-- HTML or Streamlit dashboard
+No licence has been declared in the repository. Treat the code as all-rights-reserved unless the repository owner adds a licence.
